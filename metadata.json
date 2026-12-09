@@ -1,0 +1,6 @@
+{
+  "name": "FreeLLM Claude Fallback",
+  "description": "Anthropic-compatible failover proxy, Claude Code plugin generator, and free LLM API directory powered by awesome-freellm-apis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
