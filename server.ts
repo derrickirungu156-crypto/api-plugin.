@@ -2,7 +2,14 @@ import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import dotenv from 'dotenv';
-import { AWESOME_FREELLM_PROVIDERS, type ChainNode, type GatewayHopTrace } from './src/data/providers.ts';
+import {
+  AWESOME_FREELLM_PROVIDERS,
+  CLAUDE_EMULATION_SYSTEM_PROMPT,
+  DEFAULT_CHAIN,
+  MAX_FREE_ENDPOINT_TOKENS,
+  type ChainNode,
+  type GatewayHopTrace,
+} from './src/data/providers.ts';
 
 dotenv.config();
 
@@ -57,12 +64,13 @@ function extractSystemText(system: AnthropicRequestBody['system']): string {
   return '';
 }
 
-function anthropicToOpenAIMessages(body: AnthropicRequestBody) {
+function toOpenAIMessages(body: AnthropicRequestBody) {
   const openAIMessages: Array<Record<string, unknown>> = [];
   const systemText = extractSystemText(body.system);
-  if (systemText) {
-    openAIMessages.push({ role: 'system', content: systemText });
-  }
+  const combinedSystem = systemText
+    ? `${CLAUDE_EMULATION_SYSTEM_PROMPT}\n\n${systemText}`
+    : CLAUDE_EMULATION_SYSTEM_PROMPT;
+  openAIMessages.push({ role: 'system', content: combinedSystem });
 
   for (const msg of body.messages ?? []) {
     if (typeof msg.content === 'string') {
@@ -139,7 +147,28 @@ function anthropicToolsToOpenAI(tools?: AnthropicTool[]) {
   }));
 }
 
-function openAIToAnthropicResponse(
+function parseToolArguments(rawArgs: unknown): Record<string, unknown> {
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs !== 'string') {
+    return {};
+  }
+  const stripped = rawArgs
+    .trim()
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  if (!stripped) return {};
+  try {
+    const parsed = JSON.parse(stripped);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : { value: parsed };
+  } catch {
+    return { raw: rawArgs };
+  }
+}
+
+function toAnthropicResponse(
   openAIJson: Record<string, unknown>,
   requestedModel: string,
   servedBy: { providerName: string; model: string }
@@ -157,14 +186,7 @@ function openAIToAnthropicResponse(
   if (Array.isArray(message.tool_calls)) {
     for (const tc of message.tool_calls as Array<Record<string, unknown>>) {
       const fn = (tc.function as Record<string, unknown>) ?? {};
-      let parsedArgs: Record<string, unknown> = {};
-      if (typeof fn.arguments === 'string') {
-        try {
-          parsedArgs = JSON.parse(fn.arguments);
-        } catch {
-          parsedArgs = { raw: fn.arguments };
-        }
-      }
+      const parsedArgs = parseToolArguments(fn.arguments);
       contentBlocks.push({
         type: 'tool_use',
         id: (tc.id as string) || `toolu_${Math.random().toString(36).slice(2, 10)}`,
@@ -199,6 +221,93 @@ function openAIToAnthropicResponse(
       output_tokens: usageObj.completion_tokens ?? 0,
     },
   };
+}
+
+function sendAnthropicSSE(
+  res: express.Response,
+  anthropicObj: Record<string, unknown>,
+  extraHeaders?: Record<string, string>
+) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    ...(extraHeaders ?? {}),
+  });
+  res.flushHeaders?.();
+
+  const send = (event: string, data: unknown) => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  send('message_start', {
+    type: 'message_start',
+    message: {
+      ...anthropicObj,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+    },
+  });
+
+  const blocks = Array.isArray(anthropicObj.content)
+    ? (anthropicObj.content as Array<Record<string, unknown>>)
+    : [];
+
+  blocks.forEach((block, idx) => {
+    if (block.type === 'text') {
+      send('content_block_start', {
+        type: 'content_block_start',
+        index: idx,
+        content_block: { type: 'text', text: '' },
+      });
+      const text = typeof block.text === 'string' ? block.text : '';
+      const chunkSize = 48;
+      for (let offset = 0; offset < text.length || offset === 0; offset += chunkSize) {
+        send('content_block_delta', {
+          type: 'content_block_delta',
+          index: idx,
+          delta: { type: 'text_delta', text: text.slice(offset, offset + chunkSize) },
+        });
+        if (text.length === 0) break;
+      }
+      send('content_block_stop', { type: 'content_block_stop', index: idx });
+    } else if (block.type === 'tool_use') {
+      send('content_block_start', {
+        type: 'content_block_start',
+        index: idx,
+        content_block: {
+          type: 'tool_use',
+          id: block.id,
+          name: block.name,
+          input: {},
+        },
+      });
+      send('content_block_delta', {
+        type: 'content_block_delta',
+        index: idx,
+        delta: {
+          type: 'input_json_delta',
+          partial_json: JSON.stringify(block.input ?? {}),
+        },
+      });
+      send('content_block_stop', { type: 'content_block_stop', index: idx });
+    }
+  });
+
+  const usageObj = (anthropicObj.usage as Record<string, number>) ?? {};
+  send('message_delta', {
+    type: 'message_delta',
+    delta: {
+      stop_reason: (anthropicObj.stop_reason as string) ?? 'end_turn',
+      stop_sequence: null,
+    },
+    usage: {
+      output_tokens: usageObj.output_tokens ?? 0,
+    },
+  });
+  send('message_stop', { type: 'message_stop' });
+  res.end();
 }
 
 app.get('/api/health', (_req, res) => {
@@ -261,8 +370,10 @@ app.get('/api/repo/sync', async (_req, res) => {
 async function handleAnthropicMessages(req: express.Request, res: express.Response) {
   const body = (req.body ?? {}) as AnthropicRequestBody;
   const requestedModel = body.model || 'claude-sonnet-4-20250514';
-  const chain: ChainNode[] = Array.isArray(body.chain) ? body.chain : [];
+  const isPlaygroundEnvelope = Array.isArray(body.chain);
+  const chain: ChainNode[] = isPlaygroundEnvelope ? body.chain! : DEFAULT_CHAIN;
   const dryRun = Boolean(body.dryRun);
+  const clampedFreeMaxTokens = Math.min(body.max_tokens || 4096, MAX_FREE_ENDPOINT_TOKENS);
   const traces: GatewayHopTrace[] = [];
 
   if (chain.length === 0) {
@@ -277,7 +388,7 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
     return;
   }
 
-  const openAIMessages = anthropicToOpenAIMessages(body);
+  const openAIMessages = toOpenAIMessages(body);
   const openAITools = anthropicToolsToOpenAI(body.tools);
 
   for (let i = 0; i < chain.length; i++) {
@@ -346,20 +457,41 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
         detail: `Dry-run schema translation succeeded on ${node.providerName}.`,
       });
 
-      const anthropicResponse = openAIToAnthropicResponse(simulatedPayload, requestedModel, {
+      const anthropicResponse = toAnthropicResponse(simulatedPayload, requestedModel, {
         providerName: node.providerName,
         model: node.model,
       });
 
+      const translatedRequest = {
+        endpoint: `${node.baseUrl.replace(/\/$/, '')}/chat/completions`,
+        model: node.model,
+        messages: openAIMessages,
+        max_tokens: clampedFreeMaxTokens,
+        ...(openAITools ? { tools: openAITools } : {}),
+      };
+
+      if (body.stream) {
+        sendAnthropicSSE(res, anthropicResponse, {
+          'X-Failover-Traces': JSON.stringify(traces),
+          'X-Served-By': `${node.providerName} (${node.model})`,
+          'X-Clamped-Max-Tokens': String(clampedFreeMaxTokens),
+        });
+        return;
+      }
+
+      if (!isPlaygroundEnvelope) {
+        res.status(200).json(anthropicResponse);
+        return;
+      }
+
       res.status(200).json({
         response: anthropicResponse,
-        translatedOpenAIRequest: {
-          endpoint: `${node.baseUrl.replace(/\/$/, '')}/chat/completions`,
+        servedBy: {
+          providerId: node.providerId,
+          providerName: node.providerName,
           model: node.model,
-          messages: openAIMessages,
-          max_tokens: body.max_tokens ?? 1024,
-          ...(openAITools ? { tools: openAITools } : {}),
         },
+        translatedOpenAIRequest: translatedRequest,
         traces,
       });
       return;
@@ -438,7 +570,7 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
           continue;
         }
 
-        const anthropicJson = await upstreamRes.json();
+        const anthropicJson = (await upstreamRes.json()) as Record<string, unknown>;
         traces.push({
           step: i + 1,
           providerId: node.providerId,
@@ -451,8 +583,26 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
           detail: 'Primary Anthropic API responded cleanly.',
         });
 
+        if (body.stream) {
+          sendAnthropicSSE(res, anthropicJson, {
+            'X-Failover-Traces': JSON.stringify(traces),
+            'X-Served-By': `${node.providerName} (${node.model})`,
+          });
+          return;
+        }
+
+        if (!isPlaygroundEnvelope) {
+          res.status(200).json(anthropicJson);
+          return;
+        }
+
         res.status(200).json({
           response: anthropicJson,
+          servedBy: {
+            providerId: node.providerId,
+            providerName: node.providerName,
+            model: node.model,
+          },
           translatedOpenAIRequest: null,
           traces,
         });
@@ -463,7 +613,7 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
       const openAIPayload = {
         model: node.model,
         messages: openAIMessages,
-        max_tokens: body.max_tokens ?? 1024,
+        max_tokens: clampedFreeMaxTokens,
         ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
         ...(openAITools ? { tools: openAITools } : {}),
         stream: false,
@@ -525,7 +675,7 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
       }
 
       const openAIJson = (await upstreamRes.json()) as Record<string, unknown>;
-      const anthropicResponse = openAIToAnthropicResponse(openAIJson, requestedModel, {
+      const anthropicResponse = toAnthropicResponse(openAIJson, requestedModel, {
         providerName: node.providerName,
         model: node.model,
       });
@@ -542,8 +692,27 @@ async function handleAnthropicMessages(req: express.Request, res: express.Respon
         detail: `Translated and served via ${node.providerName}.`,
       });
 
+      if (body.stream) {
+        sendAnthropicSSE(res, anthropicResponse, {
+          'X-Failover-Traces': JSON.stringify(traces),
+          'X-Served-By': `${node.providerName} (${node.model})`,
+          'X-Clamped-Max-Tokens': String(clampedFreeMaxTokens),
+        });
+        return;
+      }
+
+      if (!isPlaygroundEnvelope) {
+        res.status(200).json(anthropicResponse);
+        return;
+      }
+
       res.status(200).json({
         response: anthropicResponse,
+        servedBy: {
+          providerId: node.providerId,
+          providerName: node.providerName,
+          model: node.model,
+        },
         translatedOpenAIRequest: {
           endpoint: targetUrl,
           ...openAIPayload,

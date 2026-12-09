@@ -1,4 +1,10 @@
-import { AWESOME_FREELLM_PROVIDERS, type ChainNode, type PluginFile } from '../data/providers';
+import {
+  AWESOME_FREELLM_PROVIDERS,
+  CLAUDE_EMULATION_SYSTEM_PROMPT,
+  MAX_FREE_ENDPOINT_TOKENS,
+  type ChainNode,
+  type PluginFile,
+} from '../data/providers';
 
 export interface PluginConfigOptions {
   proxyPort: number;
@@ -146,6 +152,9 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(fs.readFileSync(path.join(__dirname, 'config.json'), 'utf8'));
 
+const CLAUDE_EMULATION_SYSTEM_PROMPT = ${JSON.stringify(CLAUDE_EMULATION_SYSTEM_PROMPT)};
+const MAX_FREE_ENDPOINT_TOKENS = ${MAX_FREE_ENDPOINT_TOKENS};
+
 function resolveFallbackModel(requestedModel, nodeModel) {
   const lower = (requestedModel || '').toLowerCase();
   if (lower.includes('haiku') && config.modelTierMap?.haiku) {
@@ -169,7 +178,10 @@ function extractSystemText(system) {
 function toOpenAIMessages(body) {
   const out = [];
   const sys = extractSystemText(body.system);
-  if (sys) out.push({ role: 'system', content: sys });
+  const combinedSystem = sys
+    ? \`\${CLAUDE_EMULATION_SYSTEM_PROMPT}\\n\\n\${sys}\`
+    : CLAUDE_EMULATION_SYSTEM_PROMPT;
+  out.push({ role: 'system', content: combinedSystem });
 
   for (const msg of body.messages || []) {
     if (typeof msg.content === 'string') {
@@ -225,6 +237,25 @@ function toOpenAITools(tools) {
   }));
 }
 
+function parseToolArguments(rawArgs) {
+  if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    return rawArgs;
+  }
+  if (typeof rawArgs !== 'string') return {};
+  const stripped = rawArgs
+    .trim()
+    .replace(/^\`\`\`(?:json)?\\s*/i, '')
+    .replace(/\\s*\`\`\`$/i, '')
+    .trim();
+  if (!stripped) return {};
+  try {
+    const parsed = JSON.parse(stripped);
+    return parsed && typeof parsed === 'object' ? parsed : { value: parsed };
+  } catch {
+    return { raw: rawArgs };
+  }
+}
+
 function toAnthropicResponse(openAIJson, requestedModel, providerLabel) {
   const choice = openAIJson.choices?.[0] || {};
   const msg = choice.message || {};
@@ -235,8 +266,7 @@ function toAnthropicResponse(openAIJson, requestedModel, providerLabel) {
   }
   if (Array.isArray(msg.tool_calls)) {
     for (const tc of msg.tool_calls) {
-      let input = {};
-      try { input = JSON.parse(tc.function?.arguments || '{}'); } catch {}
+      const input = parseToolArguments(tc.function?.arguments);
       content.push({
         type: 'tool_use',
         id: tc.id || 'toolu_' + Math.random().toString(36).slice(2, 9),
@@ -247,13 +277,20 @@ function toAnthropicResponse(openAIJson, requestedModel, providerLabel) {
   }
   if (content.length === 0) content.push({ type: 'text', text: '' });
 
+  const stopReason =
+    choice.finish_reason === 'tool_calls'
+      ? 'tool_use'
+      : choice.finish_reason === 'length'
+        ? 'max_tokens'
+        : 'end_turn';
+
   return {
     id: 'msg_' + Date.now().toString(36),
     type: 'message',
     role: 'assistant',
     model: requestedModel || providerLabel,
     content,
-    stop_reason: choice.finish_reason === 'tool_calls' ? 'tool_use' : 'end_turn',
+    stop_reason: stopReason,
     stop_sequence: null,
     usage: {
       input_tokens: openAIJson.usage?.prompt_tokens || 0,
@@ -265,9 +302,10 @@ function toAnthropicResponse(openAIJson, requestedModel, providerLabel) {
 function sendAnthropicSSE(res, anthropicObj) {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-transform',
     Connection: 'keep-alive',
   });
+  res.flushHeaders?.();
   const send = (event, data) => {
     res.write(\`event: \${event}\\ndata: \${JSON.stringify(data)}\\n\\n\`);
   };
@@ -275,10 +313,19 @@ function sendAnthropicSSE(res, anthropicObj) {
     type: 'message_start',
     message: { ...anthropicObj, content: [], stop_reason: null, stop_sequence: null },
   });
-  anthropicObj.content.forEach((block, idx) => {
+  (anthropicObj.content || []).forEach((block, idx) => {
     if (block.type === 'text') {
       send('content_block_start', { type: 'content_block_start', index: idx, content_block: { type: 'text', text: '' } });
-      send('content_block_delta', { type: 'content_block_delta', index: idx, delta: { type: 'text_delta', text: block.text } });
+      const text = typeof block.text === 'string' ? block.text : '';
+      const chunkSize = 48;
+      for (let offset = 0; offset < text.length || offset === 0; offset += chunkSize) {
+        send('content_block_delta', {
+          type: 'content_block_delta',
+          index: idx,
+          delta: { type: 'text_delta', text: text.slice(offset, offset + chunkSize) },
+        });
+        if (text.length === 0) break;
+      }
       send('content_block_stop', { type: 'content_block_stop', index: idx });
     } else if (block.type === 'tool_use') {
       send('content_block_start', {
@@ -296,8 +343,8 @@ function sendAnthropicSSE(res, anthropicObj) {
   });
   send('message_delta', {
     type: 'message_delta',
-    delta: { stop_reason: anthropicObj.stop_reason, stop_sequence: null },
-    usage: { output_tokens: anthropicObj.usage.output_tokens },
+    delta: { stop_reason: anthropicObj.stop_reason || 'end_turn', stop_sequence: null },
+    usage: { output_tokens: anthropicObj.usage?.output_tokens || 0 },
   });
   send('message_stop', { type: 'message_stop' });
   res.end();
@@ -352,6 +399,7 @@ const server = http.createServer(async (req, res) => {
         }
 
         const targetModel = resolveFallbackModel(body.model, node.model);
+        const clampedMaxTokens = Math.min(body.max_tokens || 4096, MAX_FREE_ENDPOINT_TOKENS);
         const upstream = await fetch(\`\${node.baseUrl.replace(/\\/$/, '')}/chat/completions\`, {
           method: 'POST',
           signal: controller.signal,
@@ -362,7 +410,7 @@ const server = http.createServer(async (req, res) => {
           body: JSON.stringify({
             model: targetModel,
             messages: openAIMessages,
-            max_tokens: body.max_tokens || 4096,
+            max_tokens: clampedMaxTokens,
             ...(typeof body.temperature === 'number' ? { temperature: body.temperature } : {}),
             ...(openAITools ? { tools: openAITools } : {}),
             stream: false,
